@@ -18,13 +18,27 @@ jobs:
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Show project layout
+        shell: pwsh
+        run: |
+          Write-Host "Arquivos na raiz:"
+          Get-ChildItem -Force | Select-Object Name, Mode
+
       - name: Build release executable
-        run: cargo build --release --manifest-path g733-rs/Cargo.toml
+        run: cargo build --release --verbose
+
+      - name: Verify executable
+        shell: pwsh
+        run: |
+          if (!(Test-Path "target/release/g733.exe")) {
+            throw "Executável não encontrado em target/release/g733.exe"
+          }
+          Get-Item "target/release/g733.exe" | Format-List FullName, Length
 
       - name: Upload g733.exe
         uses: actions/upload-artifact@v4
         with:
           name: g733-windows-x64
-          path: g733-rs/target/release/g733.exe
+          path: target/release/g733.exe
           if-no-files-found: error
           retention-days: 7
