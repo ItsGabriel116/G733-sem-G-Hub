@@ -37,7 +37,7 @@ USO
 
   g733 raw <feature> <fn> [bytes...]
                                chamada HID++ crua, ex.: g733 raw 1f20 0
-  g733 version
+  g733 swcontrol-test           testa SetSWControl/GetSWControl na mesma conexão\n  g733 version
 
 Os comandos também aceitam os nomes em inglês (lights, battery...) e em
 português (luzes, bateria...).
