@@ -438,6 +438,31 @@ fn raw(h: &Headset, a: &Args) -> Result<()> {
     Ok(())
 }
 
+/// Confere SetSWControl e GetSWControl sem encerrar a conexão HID entre as chamadas.
+/// Se o controle por software for assumido, libera-o de volta ao firmware ao final.
+fn sw_control_test(h: &Headset, _: &Args) -> Result<()> {
+    const LED_FEATURE: u16 = 0x8070;
+
+    let before = h.raw(LED_FEATURE, 7, &[])?;
+    println!("GetSWControl antes: {:02x} {:02x}", before[0], before[1]);
+
+    let set_reply = h.raw(LED_FEATURE, 8, &[0x01, 0x01])?;
+    println!("Resposta SetSWControl: {:02x} {:02x}", set_reply[0], set_reply[1]);
+
+    let after = h.raw(LED_FEATURE, 7, &[])?;
+    println!("GetSWControl depois (mesma conexão): {:02x} {:02x}", after[0], after[1]);
+
+    if after[0] != 0 {
+        let release_reply = h.raw(LED_FEATURE, 8, &[0x00, 0x00])?;
+        println!("Resposta ao devolver controle ao firmware: {:02x} {:02x}", release_reply[0], release_reply[1]);
+        let released = h.raw(LED_FEATURE, 7, &[])?;
+        println!("GetSWControl após liberação: {:02x} {:02x}", released[0], released[1]);
+    } else {
+        println!("O controle por software não foi confirmado; nenhuma liberação adicional foi enviada.");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
