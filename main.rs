@@ -7,6 +7,7 @@ mod eq;
 mod g733;
 mod hidpp;
 mod lights;
+mod watch;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
