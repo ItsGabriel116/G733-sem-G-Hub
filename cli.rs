@@ -75,6 +75,7 @@ pub fn run(args: Vec<String>) -> i32 {
         "eq" => eq,
         "autooff" | "auto-off" => auto_off,
         "raw" => raw,
+        "swcontrol-test" => sw_control_test,
         _ => {
             eprintln!("g733: comando desconhecido {cmd:?} (veja g733 help)");
             return 2;
