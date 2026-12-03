@@ -1,0 +1,222 @@
+//! Modo em segundo plano: mantém o LED apagado quando o fone é religado, o
+//! dongle é reconectado ou o PC volta da suspensão. Só escreve na RAM do fone
+//! (nunca na flash), então repetir o comando não desgasta a memória.
+
+use std::thread::sleep;
+use std::time::{Duration, SystemTime};
+
+use crate::g733::Headset;
+use crate::hidpp::Result;
+use crate::lights::{Effect, Light};
+
+/// Intervalo entre verificações.
+const POLL: Duration = Duration::from_secs(2);
+/// Verificações seguidas em que o comando é reenviado após o fone aparecer
+/// (o firmware pode reacender o LED logo depois de ligar).
+const BURST: u32 = 3;
+/// Reenvio de segurança, caso um religamento rápido passe despercebido.
+const REFRESH_TICKS: u32 = 15; // 15 x 2 s = 30 s
+/// Um intervalo maior que isto indica que o PC esteve suspenso.
+const SLEEP_GAP: Duration = Duration::from_secs(10);
+
+/// Decide quando reenviar o comando.
+#[derive(Default)]
+struct Policy {
+    /// Verificações seguidas com o fone online (0 = offline).
+    online_ticks: u32,
+}
+
+impl Policy {
+    fn tick(&mut self, online: bool) -> bool {
+        if !online {
+            self.online_ticks = 0;
+            return false;
+        }
+        self.online_ticks = self.online_ticks.wrapping_add(1).max(1);
+        self.online_ticks <= BURST || self.online_ticks % REFRESH_TICKS == 0
+    }
+
+    fn reset(&mut self) {
+        self.online_ticks = 0;
+    }
+}
+
+fn apply_off(h: &Headset) -> Result<()> {
+    for z in h.zones()? {
+        if z.supports(Effect::OFF) {
+            h.set_light(z.index, &Light::new(Effect::OFF), false)?;
+        }
+    }
+    Ok(())
+}
+
+/// Laço principal; só termina quando o processo é encerrado.
+pub fn watch(background: bool) -> i32 {
+    if !single_instance() {
+        if !background {
+            eprintln!("g733: já existe um \"watch\" rodando");
+        }
+        return 1;
+    }
+    if background {
+        hide_console();
+    } else {
+        println!("mantendo o LED apagado (Ctrl+C para sair)");
+    }
+
+    let mut headset: Option<Headset> = None;
+    let mut policy = Policy::default();
+    let mut last = SystemTime::now();
+    let mut was_online = false;
+    loop {
+        let now = SystemTime::now();
+        if now.duration_since(last).map_or(false, |d| d > SLEEP_GAP) {
+            headset = None;
+            policy.reset();
+        }
+        last = now;
+
+        if headset.is_none() {
+            headset = Headset::open().ok();
+        }
+        let state = headset.as_ref().map(|h| h.battery());
+        let online = matches!(&state, Some(Ok(b)) if b.active);
+        // Erro de comunicação: reabre na próxima volta (dongle removido etc.).
+        if matches!(state, Some(Err(_))) {
+            headset = None;
+        }
+        if !background && online != was_online {
+            println!("{}", if online { "fone conectado" } else { "fone desconectado" });
+        }
+        was_online = online;
+
+        if policy.tick(online) {
+            if let Some(h) = &headset {
+                if let Err(e) = apply_off(h) {
+                    if !background {
+                        eprintln!("g733: falha ao apagar: {e}");
+                    }
+                    headset = None;
+                    policy.reset();
+                }
+            }
+        }
+        sleep(POLL);
+    }
+}
+
+// --- Windows ----------------------------------------------------------------------
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn FreeConsole() -> i32;
+    fn CreateMutexW(attrs: *const u8, initial_owner: i32, name: *const u16) -> *mut u8;
+}
+
+#[cfg(windows)]
+fn hide_console() {
+    // SAFETY: chamada sem argumentos; apenas desanexa o console do processo.
+    unsafe {
+        FreeConsole();
+    }
+}
+
+#[cfg(windows)]
+fn single_instance() -> bool {
+    const ERROR_ALREADY_EXISTS: i32 = 183;
+    let name: Vec<u16> = "Local\\g733-watch\0".encode_utf16().collect();
+    // SAFETY: `name` termina em zero; o handle fica aberto até o processo sair.
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+    let err = std::io::Error::last_os_error().raw_os_error();
+    !handle.is_null() && err != Some(ERROR_ALREADY_EXISTS)
+}
+
+#[cfg(not(windows))]
+fn hide_console() {}
+
+#[cfg(not(windows))]
+fn single_instance() -> bool {
+    true
+}
+
+#[cfg(windows)]
+const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+#[cfg(windows)]
+const RUN_VALUE: &str = "g733-watch";
+
+/// Registra o `watch` para iniciar no logon e já o inicia.
+#[cfg(windows)]
+pub fn install() -> Result<()> {
+    use crate::hidpp::Error;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+
+    let exe = std::env::current_exe().map_err(|e| Error::msg(e.to_string()))?;
+    let line = format!("\"{}\" watch --background", exe.display());
+    let status = Command::new("reg")
+        .args(["add", RUN_KEY, "/v", RUN_VALUE, "/t", "REG_SZ", "/d", &line, "/f"])
+        .status()
+        .map_err(|e| Error::msg(format!("reg add: {e}")))?;
+    if !status.success() {
+        return Err(Error::msg("não foi possível gravar no registro"));
+    }
+    Command::new(&exe)
+        .args(["watch", "--background"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(DETACHED_PROCESS)
+        .spawn()
+        .map_err(|e| Error::msg(format!("iniciar: {e}")))?;
+    println!("instalado: inicia com o Windows e já está rodando");
+    println!("não mova o g733.exe (se mover, rode \"install\" de novo)");
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn uninstall() -> Result<()> {
+    use crate::hidpp::Error;
+    let status = std::process::Command::new("reg")
+        .args(["delete", RUN_KEY, "/v", RUN_VALUE, "/f"])
+        .status()
+        .map_err(|e| Error::msg(format!("reg delete: {e}")))?;
+    if !status.success() {
+        return Err(Error::msg("nada para remover (ou o registro recusou)"));
+    }
+    println!("removido da inicialização; encerre o g733.exe no Gerenciador de Tarefas");
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn install() -> Result<()> {
+    Err(crate::hidpp::Error::msg("\"install\" só existe no Windows"))
+}
+
+#[cfg(not(windows))]
+pub fn uninstall() -> Result<()> {
+    Err(crate::hidpp::Error::msg("\"uninstall\" só existe no Windows"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn applies_in_burst_then_periodically() {
+        let mut p = Policy::default();
+        let hits: Vec<u32> = (1..=31).filter_map(|i| p.tick(true).then_some(i)).collect();
+        assert_eq!(hits, vec![1, 2, 3, 15, 30]);
+    }
+
+    #[test]
+    fn reapplies_after_reconnect() {
+        let mut p = Policy::default();
+        for _ in 0..5 {
+            p.tick(true);
+        }
+        assert!(!p.tick(false));
+        assert!(p.tick(true));
+    }
+}
