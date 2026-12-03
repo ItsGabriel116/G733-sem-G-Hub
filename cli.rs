@@ -37,7 +37,7 @@ USO
 
   g733 raw <feature> <fn> [bytes...]
                                chamada HID++ crua, ex.: g733 raw 1f20 0
-  g733 swcontrol-test           testa SetSWControl/GetSWControl na mesma conexão\n  g733 version
+  g733 swcontrol-test           testa SetSWControl/GetSWControl na mesma conexão\n  g733 swcontrol-test-onebyte    testa o formato de um byte de SetSWControl\n  g733 version
 
 Os comandos também aceitam os nomes em inglês (lights, battery...) e em
 português (luzes, bateria...).
@@ -76,6 +76,7 @@ pub fn run(args: Vec<String>) -> i32 {
         "autooff" | "auto-off" => auto_off,
         "raw" => raw,
         "swcontrol-test" => sw_control_test,
+        "swcontrol-test-onebyte" => sw_control_test_onebyte,
         _ => {
             eprintln!("g733: comando desconhecido {cmd:?} (veja g733 help)");
             return 2;
@@ -460,6 +461,32 @@ fn sw_control_test(h: &Headset, _: &Args) -> Result<()> {
         println!("GetSWControl após liberação: {:02x} {:02x}", released[0], released[1]);
     } else {
         println!("O controle por software não foi confirmado; nenhuma liberação adicional foi enviada.");
+    }
+    Ok(())
+}
+
+
+/// Testa o formato de um único byte usado pelo Solaar para 0x8070 LEDControl.
+/// Se o headset assumir controle de software, devolve imediatamente ao firmware.
+fn sw_control_test_onebyte(h: &Headset, _: &Args) -> Result<()> {
+    const LED_FEATURE: u16 = 0x8070;
+
+    let before = h.raw(LED_FEATURE, 7, &[])?;
+    println!("GetSWControl antes: {:02x} {:02x}", before[0], before[1]);
+
+    let set_reply = h.raw(LED_FEATURE, 8, &[0x01])?;
+    println!("Resposta SetSWControl (um byte): {:02x} {:02x}", set_reply[0], set_reply[1]);
+
+    let after = h.raw(LED_FEATURE, 7, &[])?;
+    println!("GetSWControl depois (mesma conexão): {:02x} {:02x}", after[0], after[1]);
+
+    if after[0] != 0 {
+        let release_reply = h.raw(LED_FEATURE, 8, &[0x00])?;
+        println!("Resposta ao devolver controle ao firmware: {:02x} {:02x}", release_reply[0], release_reply[1]);
+        let released = h.raw(LED_FEATURE, 7, &[])?;
+        println!("GetSWControl após liberação: {:02x} {:02x}", released[0], released[1]);
+    } else {
+        println!("Formato de um byte também não ativou o controle; nenhum segundo comando foi enviado.");
     }
     Ok(())
 }
