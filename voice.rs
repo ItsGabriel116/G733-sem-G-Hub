@@ -1,0 +1,592 @@
+//! Subcomando `g733 voice`: Blue VO!CE (processamento de voz da Logitech) sem o G HUB.
+//!
+//! O DSP é o da DLL do APO que vem com o G HUB (`logi_audio_dts_studio_capture_apo.dll`); este
+//! programa não a distribui, só a carrega. Veja `bluevoice/` para os detalhes.
+
+// Fora do Windows não há áudio: alguns itens só são usados lá.
+#![cfg_attr(not(windows), allow(dead_code))]
+
+use std::path::{Path, PathBuf};
+
+use crate::bluevoice::params::{self, find_preset, Params, PARAMS, PRESETS};
+
+pub const DLL_NAME: &str = "logi_audio_dts_studio_capture_apo.dll";
+const DEFAULT_INPUT: &str = "G733";
+const DEFAULT_OUTPUT: &str = "CABLE Input";
+
+pub const USAGE: &str = "\
+  g733 voice run               processa o microfone do G733 e envia ao cabo virtual
+      opções: --input <trecho do nome>   (padrão: G733)
+              --output <trecho do nome>  (padrão: CABLE Input)
+              --dll <caminho>            (padrão: procura a do G HUB)
+              --background               sem janela (para o install)
+  g733 voice devices           microfones e saídas que o Windows mostra
+  g733 voice show              estado atual: preset, estágios, DLL
+  g733 voice on | off          liga/desliga o efeito (sem parar o processo)
+  g733 voice presets           lista os presets
+  g733 voice preset <nome>     aplica um preset
+  g733 voice params            todos os parâmetros, com faixa e valor atual
+  g733 voice set <param> <valor>   ex.: g733 voice set comp.thresh -24
+                                   (ganhos em dB; chaves .enable aceitam on/off)
+  g733 voice reset             volta ao neutro
+  g733 voice install | uninstall   inicia o \"voice run\" com o Windows
+";
+
+/// Argumentos: posicionais e `--flag valor` / `--flag=valor` (`--background` é booleana).
+#[derive(Default, Debug, PartialEq)]
+struct Flags {
+    pos: Vec<String>,
+    input: Option<String>,
+    output: Option<String>,
+    dll: Option<String>,
+    params: Option<String>,
+    background: bool,
+}
+
+fn parse_flags(args: &[String]) -> Result<Flags, String> {
+    let mut f = Flags::default();
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        i += 1;
+        let Some(k) = a.strip_prefix("--") else {
+            // "-3" etc. são valores, não flags
+            f.pos.push(a.clone());
+            continue;
+        };
+        let (key, inline) = match k.split_once('=') {
+            Some((k, v)) => (k, Some(v.to_string())),
+            None => (k, None),
+        };
+        if key == "background" {
+            f.background = true;
+            continue;
+        }
+        let value = match inline {
+            Some(v) => v,
+            None => {
+                let v = args.get(i).ok_or_else(|| format!("--{key} precisa de um valor"))?;
+                i += 1;
+                v.clone()
+            }
+        };
+        match key {
+            "input" | "entrada" => f.input = Some(value),
+            "output" | "saida" | "saída" => f.output = Some(value),
+            "dll" => f.dll = Some(value),
+            "params" => f.params = Some(value),
+            _ => return Err(format!("opção desconhecida: --{key}")),
+        }
+    }
+    Ok(f)
+}
+
+// --- arquivos -------------------------------------------------------------------------
+
+pub fn config_dir() -> PathBuf {
+    #[cfg(windows)]
+    let base = std::env::var_os("APPDATA").map(PathBuf::from);
+    #[cfg(not(windows))]
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
+    base.unwrap_or_else(|| PathBuf::from(".")).join("g733")
+}
+
+fn params_path(f: &Flags) -> PathBuf {
+    f.params.as_deref().map(PathBuf::from).unwrap_or_else(|| config_dir().join("bluevoice.params"))
+}
+
+fn load(path: &Path) -> Params {
+    std::fs::read_to_string(path).map(|t| Params::parse(&t)).unwrap_or_default()
+}
+
+/// Grava por arquivo temporário + rename, para o `run` nunca ler um arquivo pela metade.
+fn save(path: &Path, p: &Params) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let tmp = path.with_extension("params.tmp");
+    std::fs::write(&tmp, p.to_text()).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Procura `DLL_NAME` até `depth` níveis abaixo de `dir`.
+fn search(dir: &Path, depth: u32) -> Option<PathBuf> {
+    let direct = dir.join(DLL_NAME);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    if depth == 0 {
+        return None;
+    }
+    let mut subdirs: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.path())
+        .collect();
+    subdirs.sort();
+    subdirs.into_iter().find_map(|d| search(&d, depth - 1))
+}
+
+/// Onde está a DLL: `--dll`, variável `G733_APO_DLL`, a pasta de configuração, a do programa e,
+/// por fim, as pastas do G HUB.
+fn find_dll(explicit: Option<&str>) -> Result<PathBuf, String> {
+    if let Some(p) = explicit {
+        let p = PathBuf::from(p);
+        return if p.is_file() { Ok(p) } else { Err(format!("{} não existe", p.display())) };
+    }
+    if let Some(p) = std::env::var_os("G733_APO_DLL").map(PathBuf::from) {
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+    let mut roots: Vec<(PathBuf, u32)> = vec![(config_dir(), 0)];
+    if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
+        roots.push((dir, 0));
+    }
+    for var in ["ProgramFiles", "ProgramFiles(x86)", "ProgramData", "LOCALAPPDATA"] {
+        if let Some(base) = std::env::var_os(var).map(PathBuf::from) {
+            roots.push((base.join("LGHUB"), 8));
+            roots.push((base.join("Logitech"), 8));
+        }
+    }
+    if let Some(win) = std::env::var_os("SystemRoot").map(PathBuf::from) {
+        roots.push((win.join("System32"), 0));
+    }
+    roots.into_iter().find_map(|(dir, depth)| search(&dir, depth)).ok_or_else(|| {
+        format!(
+            "não achei {DLL_NAME}. Ela vem com o G HUB: copie-a para {} ou informe o caminho com --dll \
+             (ou na variável G733_APO_DLL)",
+            config_dir().display()
+        )
+    })
+}
+
+// --- texto ----------------------------------------------------------------------------
+
+fn fmt(v: f32) -> String {
+    let s = format!("{v:.2}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// Uma linha por estágio, na ordem de processamento.
+fn describe(p: &Params) -> Vec<String> {
+    let ui = |n: &str| p.ui(n).unwrap_or(0.0);
+    let on = |n: &str| p.get(n).is_some_and(|v| v != 0.0);
+    let state = |prefix: &str, detail: String| {
+        let flag = if on(&format!("{prefix}.enable")) { "ligado  " } else { "desligado" };
+        format!("{flag} {detail}")
+    };
+    vec![
+        format!("Passa-altas       {}", state("dpop", format!("{} Hz", fmt(ui("dpop.freq"))))),
+        format!("Redução de ruído  {}", state("nr", format!("máx. {} dB", fmt(ui("nr.attenuation_max"))))),
+        format!(
+            "Gate              {}",
+            state("exp", format!("limiar {} dB, {}:1", fmt(ui("exp.thresh")), fmt(ui("exp.ratio"))))
+        ),
+        format!(
+            "EQ de voz         {}",
+            state(
+                "veq",
+                format!(
+                    "{:+} dB @{} Hz · {:+} dB @{} Hz · {:+} dB @{} Hz",
+                    ui("veq.low_gain").round(),
+                    fmt(ui("veq.low_freq")),
+                    ui("veq.mid_gain").round(),
+                    fmt(ui("veq.mid_freq")),
+                    ui("veq.high_gain").round(),
+                    fmt(ui("veq.high_freq"))
+                )
+            )
+        ),
+        format!(
+            "De-esser          {}",
+            state("des", format!("{}:1 a {} Hz", fmt(ui("des.ratio")), fmt(ui("des.freq"))))
+        ),
+        format!(
+            "Compressor        {}",
+            state(
+                "comp",
+                format!("limiar {} dB, {}:1, ganho {} dB", fmt(ui("comp.thresh")), fmt(ui("comp.ratio")), fmt(ui("comp.makeup")))
+            )
+        ),
+        format!("Limitador         ligado   ganho {} dB", fmt(ui("lim.boost"))),
+        format!("Nível de saída    {} dB", fmt(ui(params::VOLUME))),
+    ]
+}
+
+fn preset_label(p: &Params) -> String {
+    let mut cur = p.clone();
+    cur.set_enabled(true);
+    match PRESETS.iter().find(|pr| pr.params(true) == cur) {
+        Some(pr) => pr.name.to_string(),
+        None => "personalizado".to_string(),
+    }
+}
+
+fn parse_value(name: &str, text: &str) -> Result<f32, String> {
+    if params::is_integer(name) {
+        return match text.to_lowercase().as_str() {
+            "1" | "on" | "sim" | "ligado" | "true" => Ok(1.0),
+            "0" | "off" | "nao" | "não" | "desligado" | "false" => Ok(0.0),
+            _ => Err(format!("{name}: use on/off (recebeu {text:?})")),
+        };
+    }
+    text.replace(',', ".").parse::<f32>().map_err(|_| format!("{name}: {text:?} não é um número"))
+}
+
+fn canonical(name: &str) -> &str {
+    match name {
+        "volume" | "saida" | "saída" | "output" => params::VOLUME,
+        other => other,
+    }
+}
+
+// --- comandos -------------------------------------------------------------------------
+
+pub fn run(args: &[String]) -> i32 {
+    let (sub, rest) = match args.split_first() {
+        Some((s, r)) => (s.to_lowercase(), r),
+        None => ("show".to_string(), args),
+    };
+    let flags = match parse_flags(rest) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("g733 voice: {e}");
+            return 2;
+        }
+    };
+    let result = match sub.as_str() {
+        "run" | "rodar" | "iniciar" => cmd_run(&flags),
+        "devices" | "dispositivos" => cmd_devices(),
+        "show" | "status" | "mostrar" => cmd_show(&flags),
+        "on" | "ligar" => cmd_enable(&flags, true),
+        "off" | "desligar" => cmd_enable(&flags, false),
+        "presets" => cmd_presets(),
+        "preset" => cmd_preset(&flags),
+        "params" | "parametros" | "parâmetros" => cmd_params(&flags),
+        "set" | "definir" => cmd_set(&flags),
+        "reset" | "zerar" => cmd_reset(&flags),
+        "install" | "instalar" => cmd_install(&flags),
+        "uninstall" | "desinstalar" => cmd_uninstall(),
+        "help" | "ajuda" | "-h" | "--help" => {
+            print!("USO\n{USAGE}");
+            Ok(())
+        }
+        other => Err(format!("subcomando desconhecido {other:?}\n\nUSO\n{USAGE}")),
+    };
+    match result {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("g733 voice: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_show(f: &Flags) -> Result<(), String> {
+    let path = params_path(f);
+    let p = load(&path);
+    let label = preset_label(&p);
+    println!("Blue VO!CE: {}   preset: {}", if p.enabled() { "ligado" } else { "desligado" }, label);
+    for line in describe(&p) {
+        println!("  {line}");
+    }
+    println!("\nparâmetros: {}", path.display());
+    match find_dll(f.dll.as_deref()) {
+        Ok(d) => println!("DLL: {}", d.display()),
+        Err(e) => println!("DLL: {e}"),
+    }
+    Ok(())
+}
+
+fn cmd_enable(f: &Flags, on: bool) -> Result<(), String> {
+    let path = params_path(f);
+    let mut p = load(&path);
+    p.set_enabled(on);
+    save(&path, &p)?;
+    println!("Blue VO!CE {}", if on { "ligado" } else { "desligado" });
+    Ok(())
+}
+
+fn cmd_presets() -> Result<(), String> {
+    for p in PRESETS {
+        println!("  {:<22} {}", p.id, p.name);
+        println!("  {:<22} {}", "", p.about);
+    }
+    Ok(())
+}
+
+fn cmd_preset(f: &Flags) -> Result<(), String> {
+    let Some(q) = f.pos.first() else {
+        return Err("informe o preset (veja \"g733 voice presets\")".into());
+    };
+    let preset = find_preset(q).ok_or_else(|| format!("preset {q:?} não existe (veja \"g733 voice presets\")"))?;
+    let path = params_path(f);
+    let keep = load(&path).enabled();
+    save(&path, &preset.params(keep))?;
+    println!("preset aplicado: {}", preset.name);
+    Ok(())
+}
+
+fn cmd_params(f: &Flags) -> Result<(), String> {
+    let p = load(&params_path(f));
+    for def in PARAMS {
+        let cur = p.ui(def.name).unwrap_or(0.0);
+        let range = match (params::is_integer(def.name), def.range) {
+            (true, _) => "on/off".to_string(),
+            (false, Some((lo, hi))) => format!("{} a {} {}", fmt(lo), fmt(hi), def.unit),
+            (false, None) => String::new(),
+        };
+        let value = if params::is_integer(def.name) {
+            (if cur != 0.0 { "on" } else { "off" }).to_string()
+        } else {
+            format!("{} {}", fmt(cur), def.unit)
+        };
+        println!("  {:<24} {:<14} {}", def.name, value.trim_end(), range.trim_end());
+    }
+    Ok(())
+}
+
+fn cmd_set(f: &Flags) -> Result<(), String> {
+    let (Some(name), Some(text)) = (f.pos.first(), f.pos.get(1)) else {
+        return Err("uso: g733 voice set <parâmetro> <valor>   (veja \"g733 voice params\")".into());
+    };
+    let name = canonical(name);
+    let value = parse_value(name, text)?;
+    let path = params_path(f);
+    let mut p = load(&path);
+    p.set_ui(name, value)?;
+    save(&path, &p)?;
+    println!("{name} = {}", text);
+    Ok(())
+}
+
+fn cmd_reset(f: &Flags) -> Result<(), String> {
+    let path = params_path(f);
+    let keep = load(&path).enabled();
+    save(&path, &PRESETS[0].params(keep))?;
+    println!("voltou ao neutro");
+    Ok(())
+}
+
+// --- áudio / Windows --------------------------------------------------------------------
+
+#[cfg(windows)]
+fn cmd_devices() -> Result<(), String> {
+    let (ins, outs) = crate::bluevoice::audio::devices()?;
+    println!("Microfones:");
+    for n in &ins {
+        println!("  {n}");
+    }
+    println!("\nSaídas:");
+    for n in &outs {
+        println!("  {n}");
+    }
+    println!("\nUse --input / --output com um trecho do nome (padrões: {DEFAULT_INPUT:?} e {DEFAULT_OUTPUT:?}).");
+    Ok(())
+}
+
+#[cfg(windows)]
+fn cmd_run(f: &Flags) -> Result<(), String> {
+    if !crate::watch::single_instance("g733-voice") {
+        return Err("já existe um \"voice run\" rodando".into());
+    }
+    let dll = find_dll(f.dll.as_deref())?;
+    let opts = crate::bluevoice::audio::Options {
+        dll,
+        params_file: params_path(f),
+        input: f.input.clone().unwrap_or_else(|| DEFAULT_INPUT.into()),
+        output: f.output.clone().unwrap_or_else(|| DEFAULT_OUTPUT.into()),
+    };
+    if f.background {
+        crate::watch::hide_console();
+    } else {
+        println!("Blue VO!CE: {} → {}  (Ctrl+C para sair)", opts.input, opts.output);
+    }
+    crate::bluevoice::audio::run(&opts, !f.background)
+}
+
+#[cfg(windows)]
+const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+#[cfg(windows)]
+const RUN_VALUE: &str = "g733-voice";
+
+#[cfg(windows)]
+fn cmd_install(f: &Flags) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+
+    let dll = find_dll(f.dll.as_deref())?; // falha agora, não no próximo logon
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    // Opções que o usuário passou (a DLL já resolvida, para não depender da busca no logon).
+    let mut extra: Vec<(&str, String)> = Vec::new();
+    if let Some(v) = &f.input {
+        extra.push(("--input", v.clone()));
+    }
+    if let Some(v) = &f.output {
+        extra.push(("--output", v.clone()));
+    }
+    extra.push(("--dll", dll.display().to_string()));
+    if let Some(v) = &f.params {
+        extra.push(("--params", v.clone()));
+    }
+
+    let mut line = format!("\"{}\" voice run --background", exe.display());
+    for (flag, v) in &extra {
+        line.push_str(&format!(" {flag} \"{v}\""));
+    }
+    let status = Command::new("reg")
+        .args(["add", RUN_KEY, "/v", RUN_VALUE, "/t", "REG_SZ", "/d", &line, "/f"])
+        .status()
+        .map_err(|e| format!("reg add: {e}"))?;
+    if !status.success() {
+        return Err("não foi possível gravar no registro".into());
+    }
+    let mut cmd = Command::new(&exe);
+    cmd.args(["voice", "run", "--background"]);
+    for (flag, v) in &extra {
+        cmd.arg(flag).arg(v);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(DETACHED_PROCESS)
+        .spawn()
+        .map_err(|e| format!("iniciar: {e}"))?;
+    println!("instalado: inicia com o Windows e já está rodando");
+    println!("não mova o g733.exe (se mover, rode \"voice install\" de novo)");
+    Ok(())
+}
+
+#[cfg(windows)]
+fn cmd_uninstall() -> Result<(), String> {
+    let status = std::process::Command::new("reg")
+        .args(["delete", RUN_KEY, "/v", RUN_VALUE, "/f"])
+        .status()
+        .map_err(|e| format!("reg delete: {e}"))?;
+    if !status.success() {
+        return Err("nada para remover (ou o registro recusou)".into());
+    }
+    println!("removido da inicialização; encerre o g733.exe no Gerenciador de Tarefas");
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn windows_only<T>() -> Result<T, String> {
+    Err("o processamento de áudio só existe no Windows (a configuração — show, preset, set — funciona em qualquer sistema)".into())
+}
+
+#[cfg(not(windows))]
+fn cmd_devices() -> Result<(), String> {
+    windows_only()
+}
+
+#[cfg(not(windows))]
+fn cmd_run(_: &Flags) -> Result<(), String> {
+    windows_only()
+}
+
+#[cfg(not(windows))]
+fn cmd_install(_: &Flags) -> Result<(), String> {
+    windows_only()
+}
+
+#[cfg(not(windows))]
+fn cmd_uninstall() -> Result<(), String> {
+    windows_only()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn flags_parse_positionals_values_and_negative_numbers() {
+        let f = parse_flags(&s(&["comp.thresh", "-24", "--input", "G733", "--output=CABLE", "--background"])).unwrap();
+        assert_eq!(f.pos, s(&["comp.thresh", "-24"]));
+        assert_eq!(f.input.as_deref(), Some("G733"));
+        assert_eq!(f.output.as_deref(), Some("CABLE"));
+        assert!(f.background);
+        assert!(parse_flags(&s(&["--zzz", "1"])).is_err());
+        assert!(parse_flags(&s(&["--input"])).unwrap_err().contains("precisa de um valor"));
+    }
+
+    #[test]
+    fn values_parse_with_comma_and_on_off() {
+        assert_eq!(parse_value("comp.thresh", "-24,5").unwrap(), -24.5);
+        assert_eq!(parse_value("dpop.enable", "on").unwrap(), 1.0);
+        assert_eq!(parse_value("dpop.enable", "não").unwrap(), 0.0);
+        assert!(parse_value("dpop.enable", "talvez").is_err());
+        assert!(parse_value("dpop.freq", "abc").is_err());
+        assert_eq!(canonical("volume"), "micopt.volume");
+        assert_eq!(canonical("dpop.freq"), "dpop.freq");
+    }
+
+    #[test]
+    fn describe_and_label_for_the_screenshot_preset() {
+        let p = find_preset("perfecta").unwrap().params(true);
+        assert_eq!(preset_label(&p), "Voz Perfecta 2021 - AA");
+        let lines = describe(&p);
+        assert!(lines[0].contains("ligado") && lines[0].contains("90 Hz"), "{}", lines[0]);
+        assert!(lines[1].contains("-25 dB"), "{}", lines[1]);
+        assert!(lines[2].contains("-35 dB"), "{}", lines[2]);
+        assert!(lines[3].contains("+11 dB @220 Hz") && lines[3].contains("@5000 Hz"), "{}", lines[3]);
+        assert!(lines[4].contains("10:1"), "{}", lines[4]);
+        assert!(lines[5].contains("-20 dB"), "{}", lines[5]);
+        assert!(lines[6].contains("-2 dB"), "{}", lines[6]);
+        let mut edited = p.clone();
+        edited.set_ui("comp.thresh", -30.0).unwrap();
+        assert_eq!(preset_label(&edited), "personalizado");
+        assert_eq!(preset_label(&Params::default()), "Neutro");
+        // ligar/desligar não muda o nome do preset
+        let mut off = p;
+        off.set_enabled(false);
+        assert_eq!(preset_label(&off), "Voz Perfecta 2021 - AA");
+    }
+
+    #[test]
+    fn save_and_load_round_trip_with_commands() {
+        let dir = std::env::temp_dir().join(format!("g733-voice-test-{}", std::process::id()));
+        let path = dir.join("bluevoice.params");
+        let flags = Flags { params: Some(path.display().to_string()), pos: s(&["comp.thresh", "-30"]), ..Flags::default() };
+        cmd_set(&flags).unwrap();
+        assert_eq!(load(&path).get("comp.thresh"), Some(-30.0));
+        let bad = Flags { params: flags.params.clone(), pos: s(&["comp.thresh", "-300"]), ..Flags::default() };
+        assert!(cmd_set(&bad).unwrap_err().contains("fora da faixa"));
+        assert_eq!(load(&path).get("comp.thresh"), Some(-30.0), "valor recusado não grava");
+        let v = Flags { params: flags.params.clone(), pos: s(&["volume", "-6"]), ..Flags::default() };
+        cmd_set(&v).unwrap();
+        assert!((load(&path).ui("micopt.volume").unwrap() + 6.0).abs() < 1e-3);
+        cmd_enable(&Flags { params: flags.params.clone(), ..Flags::default() }, false).unwrap();
+        assert!(!load(&path).enabled());
+        cmd_preset(&Flags { params: flags.params.clone(), pos: s(&["perfecta"]), ..Flags::default() }).unwrap();
+        let p = load(&path);
+        assert!(!p.enabled(), "o preset mantém o liga/desliga");
+        assert_eq!(p.get("dpop.freq"), Some(90.0));
+        cmd_reset(&Flags { params: flags.params.clone(), ..Flags::default() }).unwrap();
+        assert_eq!(load(&path).get("dpop.enable"), Some(0.0));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn finds_the_dll_inside_nested_g_hub_folders() {
+        let root = std::env::temp_dir().join(format!("g733-dll-test-{}", std::process::id()));
+        let deep = root.join("depots").join("1234").join("apo");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join(DLL_NAME), b"x").unwrap();
+        assert_eq!(search(&root, 8), Some(deep.join(DLL_NAME)));
+        assert_eq!(search(&root, 1), None, "respeita o limite de profundidade");
+        let explicit = deep.join(DLL_NAME);
+        assert_eq!(find_dll(Some(explicit.to_str().unwrap())).unwrap(), explicit);
+        assert!(find_dll(Some("/não/existe.dll")).is_err());
+        std::fs::remove_dir_all(&root).ok();
+    }
+}
