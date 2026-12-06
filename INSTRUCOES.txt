@@ -1,0 +1,16 @@
+Integração Blue VO!CE para ItsGabriel116/G733-sem-G-Hub
+
+Extraia o conteúdo na raiz do repositório (ao lado de main.rs e cli.rs).
+Esta pasta contém somente os módulos novos vindos de g733-rs-bluevoice.zip:
+- bluevoice/*.rs
+- voice.rs
+
+A branch feature/bluevoice-windows-audio já recebeu as alterações de integração em:
+- main.rs (registra mod bluevoice e mod voice)
+- cli.rs (encaminha g733 voice)
+- Cargo.toml (adiciona cpal no Windows)
+- build-windows.yml (compila também em pull_request)
+
+Depois de adicionar estes arquivos à branch, execute cargo build --release no Windows
+ou deixe o GitHub Actions validar o pull request.
+A DLL Logitech não é incluída. O áudio continua usando VB-CABLE nesta etapa.
