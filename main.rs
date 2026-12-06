@@ -2,12 +2,14 @@
 //!
 //! Port em Rust (CLI) do projeto g733-control, de Felipe Romani (MIT).
 
+mod bluevoice;
 mod cli;
 mod eq;
 mod g733;
 mod hidpp;
 mod lights;
 mod watch;
+mod voice;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
