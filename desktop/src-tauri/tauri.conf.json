@@ -5,6 +5,7 @@
   "identifier": "com.itsgabriel116.g733control",
   "build": { "frontendDist": "../ui" },
   "app": {
+    "withGlobalTauri": true,
     "windows": [{
       "title": "G733 Control",
       "width": 1180,
