@@ -96,10 +96,12 @@ fn audio_status(state: State<'_, AudioProcess>) -> Result<String, String> {
     if let Some(child) = slot.as_mut() {
         match child.try_wait().map_err(|e| e.to_string())? {
             None => {
-                if log.contains("Blue VO!CE ativo:") {
+                let last_active = log.rfind("Blue VO!CE ativo:");
+                let last_error = log.rfind("g733 voice:");
+                if last_active.is_some() && last_active > last_error {
                     return Ok(format!("ATIVO\n{log}"));
                 }
-                if log.trim().lines().any(|line| line.starts_with("g733 voice:")) {
+                if last_error.is_some() {
                     return Ok(format!("AGUARDANDO\n{log}"));
                 }
                 return Ok(format!("INICIANDO\n{log}"));
