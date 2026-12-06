@@ -32,8 +32,10 @@ pub struct Options {
     pub params_file: PathBuf,
     /// Trecho do nome do microfone (sem diferenciar maiúsculas).
     pub input: String,
-    /// Trecho do nome da saída.
+    /// Trecho do nome da saída virtual (VB-CABLE).
     pub output: String,
+    /// Trecho opcional do nome da saída física para monitorar a voz processada.
+    pub monitor: Option<String>,
 }
 
 /// Tempo entre tentativas quando o fone/cabo não está disponível.
@@ -119,6 +121,7 @@ fn build_input<T>(
     mut engine: Engine<Micopt>,
     pending: Arc<Mutex<Option<Micopt>>>,
     ring: Arc<Mutex<Ring>>,
+    monitor_ring: Option<Arc<Mutex<Ring>>>,
     failed: Arc<AtomicBool>,
 ) -> Result<Stream, String>
 where
@@ -148,6 +151,9 @@ where
             engine.push(&mono, &mut done);
             if !done.is_empty() {
                 lock(&ring).push(&done);
+                if let Some(monitor) = &monitor_ring {
+                    lock(monitor).push(&done);
+                }
             }
         },
         move |e| {
@@ -208,8 +214,19 @@ fn session(opts: &Options, lib: &Arc<WinDll>, verbose: bool) -> Result<(), Strin
         ));
     }
 
+    let monitor_dev = if let Some(name) = opts.monitor.as_deref() {
+        let dev = find(host.output_devices().map_err(|e| e.to_string())?, name)
+            .ok_or_else(|| format!("saída de monitoramento com {name:?} não encontrada"))?;
+        let cfg = dev.default_output_config().map_err(|e| format!("formato da saída de monitoramento: {e}"))?;
+        if cfg.sample_rate().0 != rate {
+            return Err(format!("o microfone roda a {rate} Hz e o monitoramento a {} Hz; configure ambos para a mesma taxa (preferencialmente 48000 Hz)", cfg.sample_rate().0));
+        }
+        Some((dev, cfg))
+    } else { None };
+
     let first = new_instance(lib, rate, &load_params(&opts.params_file))?;
     let ring = Arc::new(Mutex::new(Ring::new(first.block())));
+    let monitor_ring = monitor_dev.as_ref().map(|_| Arc::new(Mutex::new(Ring::new(first.block()))));
     let pending: Arc<Mutex<Option<Micopt>>> = Arc::new(Mutex::new(None));
     let failed = Arc::new(AtomicBool::new(false));
 
@@ -217,9 +234,9 @@ fn session(opts: &Options, lib: &Arc<WinDll>, verbose: bool) -> Result<(), Strin
     let out_conf: StreamConfig = out_cfg.config();
     let engine = Engine::new(first);
     let in_stream = match in_cfg.sample_format() {
-        SampleFormat::F32 => build_input::<f32>(&in_dev, &in_conf, engine, pending.clone(), ring.clone(), failed.clone()),
-        SampleFormat::I16 => build_input::<i16>(&in_dev, &in_conf, engine, pending.clone(), ring.clone(), failed.clone()),
-        SampleFormat::I32 => build_input::<i32>(&in_dev, &in_conf, engine, pending.clone(), ring.clone(), failed.clone()),
+        SampleFormat::F32 => build_input::<f32>(&in_dev, &in_conf, engine, pending.clone(), ring.clone(), monitor_ring.clone(), failed.clone()),
+        SampleFormat::I16 => build_input::<i16>(&in_dev, &in_conf, engine, pending.clone(), ring.clone(), monitor_ring.clone(), failed.clone()),
+        SampleFormat::I32 => build_input::<i32>(&in_dev, &in_conf, engine, pending.clone(), ring.clone(), monitor_ring.clone(), failed.clone()),
         other => Err(format!("formato de amostra {other:?} do microfone não suportado")),
     }?;
     let out_stream = match out_cfg.sample_format() {
@@ -228,8 +245,21 @@ fn session(opts: &Options, lib: &Arc<WinDll>, verbose: bool) -> Result<(), Strin
         SampleFormat::I32 => build_output::<i32>(&out_dev, &out_conf, ring.clone(), failed.clone()),
         other => Err(format!("formato de amostra {other:?} da saída não suportado")),
     }?;
-    // A saída primeiro: assim ela já está pedindo áudio quando o primeiro bloco ficar pronto.
-    out_stream.play().map_err(|e| format!("iniciar a saída: {e}"))?;
+    let monitor_stream = if let (Some((dev, cfg)), Some(monitor_ring)) = (monitor_dev.as_ref(), monitor_ring.clone()) {
+        let conf: StreamConfig = cfg.config();
+        let stream = match cfg.sample_format() {
+            SampleFormat::F32 => build_output::<f32>(dev, &conf, monitor_ring, failed.clone()),
+            SampleFormat::I16 => build_output::<i16>(dev, &conf, monitor_ring, failed.clone()),
+            SampleFormat::I32 => build_output::<i32>(dev, &conf, monitor_ring, failed.clone()),
+            other => Err(format!("formato de amostra {other:?} do monitoramento não suportado")),
+        }?;
+        Some(stream)
+    } else { None };
+
+    out_stream.play().map_err(|e| format!("iniciar a saída VB-CABLE: {e}"))?;
+    if let Some(stream) = &monitor_stream {
+        stream.play().map_err(|e| format!("iniciar o monitoramento: {e}"))?;
+    }
     in_stream.play().map_err(|e| format!("iniciar o microfone: {e}"))?;
 
     if verbose {
@@ -238,6 +268,9 @@ fn session(opts: &Options, lib: &Arc<WinDll>, verbose: bool) -> Result<(), Strin
             in_dev.name().unwrap_or_default(),
             out_dev.name().unwrap_or_default()
         );
+        if let Some((dev, _)) = &monitor_dev {
+            println!("monitoramento ativo: {}", dev.name().unwrap_or_default());
+        }
         println!("use a outra ponta do cabo como microfone nos aplicativos");
     }
 
@@ -260,6 +293,7 @@ fn session(opts: &Options, lib: &Arc<WinDll>, verbose: bool) -> Result<(), Strin
     }
     drop(in_stream);
     drop(out_stream);
+    drop(monitor_stream);
     Err("um dos dispositivos de áudio parou (fone desligado ou cabo removido)".into())
 }
 

@@ -18,6 +18,7 @@ pub const USAGE: &str = "\
   g733 voice run               processa o microfone do G733 e envia ao cabo virtual
       opções: --input <trecho do nome>   (padrão: G733)
               --output <trecho do nome>  (padrão: CABLE Input)
+              --monitor <trecho do nome>  (opcional; ex.: G733 para ouvir a voz processada)
               --dll <caminho>            (padrão: procura a do G HUB)
               --background               sem janela (para o install)
   g733 voice devices           microfones e saídas que o Windows mostra
@@ -38,6 +39,7 @@ struct Flags {
     pos: Vec<String>,
     input: Option<String>,
     output: Option<String>,
+    monitor: Option<String>,
     dll: Option<String>,
     params: Option<String>,
     background: bool,
@@ -73,6 +75,7 @@ fn parse_flags(args: &[String]) -> Result<Flags, String> {
         match key {
             "input" | "entrada" => f.input = Some(value),
             "output" | "saida" | "saída" => f.output = Some(value),
+            "monitor" | "monitoramento" => f.monitor = Some(value),
             "dll" => f.dll = Some(value),
             "params" => f.params = Some(value),
             _ => return Err(format!("opção desconhecida: --{key}")),
@@ -400,6 +403,7 @@ fn cmd_run(f: &Flags) -> Result<(), String> {
         params_file: params_path(f),
         input: f.input.clone().unwrap_or_else(|| DEFAULT_INPUT.into()),
         output: f.output.clone().unwrap_or_else(|| DEFAULT_OUTPUT.into()),
+        monitor: f.monitor.clone(),
     };
     if f.background {
         crate::watch::hide_console();
@@ -429,6 +433,9 @@ fn cmd_install(f: &Flags) -> Result<(), String> {
     }
     if let Some(v) = &f.output {
         extra.push(("--output", v.clone()));
+    }
+    if let Some(v) = &f.monitor {
+        extra.push(("--monitor", v.clone()));
     }
     extra.push(("--dll", dll.display().to_string()));
     if let Some(v) = &f.params {

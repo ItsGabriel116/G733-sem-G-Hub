@@ -1,4 +1,4 @@
-//! Modo em segundo plano: mantém o LED apagado quando o fone é religado, o
+//! Modo em segundo plano: restaura a iluminação definida quando o fone é religado, o
 //! dongle é reconectado ou o PC volta da suspensão. Só escreve na RAM do fone
 //! (nunca na flash), então repetir o comando não desgasta a memória.
 
@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime};
 
 use crate::g733::Headset;
 use crate::hidpp::Result;
-use crate::lights::{Effect, Light};
+use crate::lights::Light;
 
 /// Intervalo entre verificações.
 const POLL: Duration = Duration::from_secs(2);
@@ -41,11 +41,17 @@ impl Policy {
     }
 }
 
-fn apply_off(h: &Headset) -> Result<()> {
-    for z in h.zones()? {
-        if z.supports(Effect::OFF) {
-            h.set_light(z.index, &Light::new(Effect::OFF), false)?;
-        }
+/// Captura a configuração de iluminação atualmente definida no headset.
+fn capture_lights(h: &Headset) -> Vec<(u8, Light)> {
+    h.zones().unwrap_or_default().into_iter()
+        .filter_map(|zone| h.light(zone.index).ok().map(|light| (zone.index, light)))
+        .collect()
+}
+
+/// Reaplica a configuração capturada, sem gravar repetidamente na flash.
+fn apply_lights(h: &Headset, lights: &[(u8, Light)]) -> Result<()> {
+    for (zone, light) in lights {
+        h.set_light(*zone, light, false)?;
     }
     Ok(())
 }
@@ -61,11 +67,13 @@ pub fn watch(background: bool) -> i32 {
     if background {
         hide_console();
     } else {
-        println!("mantendo o LED apagado (Ctrl+C para sair)");
+        println!("mantendo a iluminação definida ao reconectar (Ctrl+C para sair)");
     }
 
     let mut headset: Option<Headset> = None;
     let mut policy = Policy::default();
+    // Preserva a configuração escolhida durante as desconexões.
+    let mut desired_lights: Vec<(u8, Light)> = Vec::new();
     let mut last = SystemTime::now();
     let mut was_online = false;
     loop {
@@ -90,9 +98,18 @@ pub fn watch(background: bool) -> i32 {
         }
         was_online = online;
 
+        if online && desired_lights.is_empty() {
+            if let Some(h) = &headset {
+                desired_lights = capture_lights(h);
+                if !background {
+                    println!("configuração de iluminação capturada ({} zonas)", desired_lights.len());
+                }
+            }
+        }
+
         if policy.tick(online) {
             if let Some(h) = &headset {
-                if let Err(e) = apply_off(h) {
+                if let Err(e) = apply_lights(h, &desired_lights) {
                     if !background {
                         eprintln!("g733: falha ao apagar: {e}");
                     }
