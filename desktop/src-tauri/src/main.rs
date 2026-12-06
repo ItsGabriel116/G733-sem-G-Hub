@@ -40,18 +40,20 @@ fn read_log(path: &PathBuf) -> String {
 }
 
 #[tauri::command]
-fn run_cli(args: Vec<String>) -> Result<String, String> {
-    if args.is_empty() { return Err("Nenhum comando informado.".into()); }
-    let output = Command::new(cli_path()?).args(args).stdin(Stdio::null()).output()
-        .map_err(|e| format!("Não foi possível executar o G733: {e}"))?;
-    let mut text = String::from_utf8_lossy(&output.stdout).to_string();
-    let err = String::from_utf8_lossy(&output.stderr);
-    if !err.trim().is_empty() { if !text.is_empty() { text.push('\n'); } text.push_str(err.trim()); }
-    if output.status.success() {
-        Ok(if text.trim().is_empty() { "Comando concluído.".into() } else { text })
-    } else {
-        Err(if text.trim().is_empty() { format!("Comando terminou com código {}.", output.status) } else { text })
-    }
+async fn run_cli(args: Vec<String>) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if args.is_empty() { return Err("Nenhum comando informado.".into()); }
+        let output = Command::new(cli_path()?).args(args).stdin(Stdio::null()).output()
+            .map_err(|e| format!("Não foi possível executar o G733: {e}"))?;
+        let mut text = String::from_utf8_lossy(&output.stdout).to_string();
+        let err = String::from_utf8_lossy(&output.stderr);
+        if !err.trim().is_empty() { if !text.is_empty() { text.push('\n'); } text.push_str(err.trim()); }
+        if output.status.success() {
+            Ok(if text.trim().is_empty() { "Comando concluído.".into() } else { text })
+        } else {
+            Err(if text.trim().is_empty() { format!("Comando terminou com código {}.", output.status) } else { text })
+        }
+    }).await.map_err(|e| format!("A consulta do G733 falhou: {e}"))?
 }
 
 #[tauri::command]
