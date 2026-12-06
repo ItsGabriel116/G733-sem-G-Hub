@@ -3,7 +3,7 @@ name: Build G733 Windows
 on:
   workflow_dispatch:
   push:
-    branches: [main, master, feature/bluevoice-windows-audio]
+    branches: [main, master, feature/bluevoice-windows-audio, feature/tauri-gui]
   pull_request:
     branches: [main, master]
 
@@ -42,5 +42,24 @@ jobs:
         with:
           name: g733-windows-x64
           path: target/release/g733.exe
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Build G733 Control desktop app
+        run: cargo build --release --manifest-path desktop/src-tauri/Cargo.toml
+
+      - name: Stage CLI beside desktop app
+        shell: pwsh
+        run: |
+          Copy-Item "target/release/g733.exe" "desktop/src-tauri/target/release/g733.exe" -Force
+          Get-Item "desktop/src-tauri/target/release/g733-desktop.exe", "desktop/src-tauri/target/release/g733.exe" | Format-Table FullName, Length
+
+      - name: Upload desktop application
+        uses: actions/upload-artifact@v4
+        with:
+          name: g733-control-desktop-windows-x64
+          path: |
+            desktop/src-tauri/target/release/g733-desktop.exe
+            desktop/src-tauri/target/release/g733.exe
           if-no-files-found: error
           retention-days: 7
