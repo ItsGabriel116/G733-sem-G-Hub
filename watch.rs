@@ -52,7 +52,7 @@ fn apply_off(h: &Headset) -> Result<()> {
 
 /// Laço principal; só termina quando o processo é encerrado.
 pub fn watch(background: bool) -> i32 {
-    if !single_instance() {
+    if !single_instance("g733-watch") {
         if !background {
             eprintln!("g733: já existe um \"watch\" rodando");
         }
@@ -115,7 +115,7 @@ extern "system" {
 }
 
 #[cfg(windows)]
-fn hide_console() {
+pub fn hide_console() {
     // SAFETY: chamada sem argumentos; apenas desanexa o console do processo.
     unsafe {
         FreeConsole();
@@ -123,9 +123,10 @@ fn hide_console() {
 }
 
 #[cfg(windows)]
-fn single_instance() -> bool {
+pub fn single_instance(instance_name: &str) -> bool {
     const ERROR_ALREADY_EXISTS: i32 = 183;
-    let name: Vec<u16> = "Local\\g733-watch\0".encode_utf16().collect();
+    let mutex_name = format!("Local\\{}\0", instance_name);
+    let name: Vec<u16> = mutex_name.encode_utf16().collect();
     // SAFETY: `name` termina em zero; o handle fica aberto até o processo sair.
     let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
     let err = std::io::Error::last_os_error().raw_os_error();
@@ -133,10 +134,10 @@ fn single_instance() -> bool {
 }
 
 #[cfg(not(windows))]
-fn hide_console() {}
+pub fn hide_console() {}
 
 #[cfg(not(windows))]
-fn single_instance() -> bool {
+pub fn single_instance(_instance_name: &str) -> bool {
     true
 }
 
