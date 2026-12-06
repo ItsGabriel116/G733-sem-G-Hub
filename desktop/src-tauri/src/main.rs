@@ -50,7 +50,7 @@ fn run_cli(args: Vec<String>) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn start_audio(state: State<'_, AudioProcess>) -> Result<String, String> {
+fn start_audio(state: State<'_, AudioProcess>, monitor: bool) -> Result<String, String> {
     let mut slot = state.child.lock().map_err(|_| "Falha ao acessar processo de áudio.")?;
     if let Some(child) = slot.as_mut() {
         if child.try_wait().map_err(|e| e.to_string())?.is_none() {
@@ -67,7 +67,12 @@ fn start_audio(state: State<'_, AudioProcess>) -> Result<String, String> {
     log.flush().map_err(|e| e.to_string())?;
     let stderr = log.try_clone().map_err(|e| e.to_string())?;
 
-    let child = Command::new(exe).args(["voice", "run"]).stdin(Stdio::null())
+    let mut command = Command::new(exe);
+    command.args(["voice", "run"]);
+    if monitor {
+        command.args(["--monitor", "G733"]);
+    }
+    let child = command.stdin(Stdio::null())
         .stdout(Stdio::from(log)).stderr(Stdio::from(stderr)).spawn()
         .map_err(|e| format!("Não foi possível iniciar o áudio: {e}"))?;
 
