@@ -64,6 +64,7 @@ pub fn run(args: Vec<String>) -> i32 {
             return 0;
         }
         // O monitor não exige que o headset esteja conectado para iniciar.
+        "voice" | "voz" => return crate::voice::run(rest),
         "watch" | "vigiar" => return crate::watch::watch(rest.iter().any(|a| a == "--background")),
         "install" | "instalar" => return finish(crate::watch::install()),
         "uninstall" | "desinstalar" => return finish(crate::watch::uninstall()),
