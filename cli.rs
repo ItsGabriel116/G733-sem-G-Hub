@@ -37,7 +37,7 @@ USO
 
   g733 raw <feature> <fn> [bytes...]
                                chamada HID++ crua, ex.: g733 raw 1f20 0
-  g733 swcontrol-test           testa SetSWControl/GetSWControl na mesma conexão\n  g733 swcontrol-test-onebyte    testa o formato de um byte de SetSWControl\n  g733 watch                   mantém o LED apagado enquanto rodar\n  g733 install                 inicia o watch com o Windows (e já agora)\n  g733 uninstall               remove da inicialização\n  g733 version
+  g733 swcontrol-test           testa SetSWControl/GetSWControl na mesma conexão\n  g733 swcontrol-test-onebyte    testa o formato de um byte de SetSWControl\n  g733 voice <comando>         Blue VO!CE (run, devices, presets, set...)\n  g733 watch                   mantém o LED apagado enquanto rodar\n  g733 install                 inicia o watch com o Windows (e já agora)\n  g733 uninstall               remove da inicialização\n  g733 version
 
 Os comandos também aceitam os nomes em inglês (lights, battery...) e em
 português (luzes, bateria...).
@@ -64,6 +64,7 @@ pub fn run(args: Vec<String>) -> i32 {
             return 0;
         }
         // O monitor não exige que o headset esteja conectado para iniciar.
+        "voice" | "voz" => return crate::voice::run(rest),
         "watch" | "vigiar" => return crate::watch::watch(rest.iter().any(|a| a == "--background")),
         "install" | "instalar" => return finish(crate::watch::install()),
         "uninstall" | "desinstalar" => return finish(crate::watch::uninstall()),
