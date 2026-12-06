@@ -13,6 +13,11 @@ struct AudioProcess {
     log_path: Mutex<Option<PathBuf>>,
 }
 
+#[derive(Default)]
+struct WatchProcess {
+    child: Mutex<Option<Child>>,
+}
+
 fn cli_path() -> Result<PathBuf, String> {
     let current = std::env::current_exe().map_err(|e| e.to_string())?;
     let beside = current.with_file_name("g733.exe");
@@ -120,8 +125,50 @@ fn audio_status(state: State<'_, AudioProcess>) -> Result<String, String> {
     if log.trim().is_empty() { Ok("PARADO".into()) } else { Ok(format!("PARADO\n{log}")) }
 }
 
+
+#[tauri::command]
+fn start_watch(state: State<'_, WatchProcess>) -> Result<String, String> {
+    let mut slot = state.child.lock().map_err(|_| "Falha ao acessar o monitor de reconexão.")?;
+    if let Some(child) = slot.as_mut() {
+        if child.try_wait().map_err(|e| e.to_string())?.is_none() {
+            return Ok("O monitor de reconexão já está ativo.".into());
+        }
+        *slot = None;
+    }
+    let child = Command::new(cli_path()?)
+        .args(["watch", "--background"])
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .spawn().map_err(|e| format!("Não foi possível iniciar o watch: {e}"))?;
+    *slot = Some(child);
+    Ok("Monitor de reconexão iniciado.".into())
+}
+
+#[tauri::command]
+fn stop_watch(state: State<'_, WatchProcess>) -> Result<String, String> {
+    let mut slot = state.child.lock().map_err(|_| "Falha ao acessar o monitor de reconexão.")?;
+    let Some(mut child) = slot.take() else { return Ok("O monitor não está em execução.".into()); };
+    if child.try_wait().map_err(|e| e.to_string())?.is_none() {
+        child.kill().map_err(|e| format!("Não foi possível encerrar o watch: {e}"))?;
+        let _ = child.wait();
+    }
+    Ok("Monitor de reconexão encerrado.".into())
+}
+
+#[tauri::command]
+fn watch_status(state: State<'_, WatchProcess>) -> Result<bool, String> {
+    let mut slot = state.child.lock().map_err(|_| "Falha ao acessar o monitor de reconexão.")?;
+    if let Some(child) = slot.as_mut() {
+        match child.try_wait().map_err(|e| e.to_string())? {
+            None => Ok(true),
+            Some(_) => { *slot = None; Ok(false) }
+        }
+    } else {
+        Ok(false)
+    }
+}
+
 fn main() {
-    tauri::Builder::default().manage(AudioProcess::default())
-        .invoke_handler(tauri::generate_handler![run_cli, start_audio, stop_audio, audio_status])
+    tauri::Builder::default().manage(AudioProcess::default()).manage(WatchProcess::default())
+        .invoke_handler(tauri::generate_handler![run_cli, start_audio, stop_audio, audio_status, start_watch, stop_watch, watch_status])
         .run(tauri::generate_context!()).expect("erro ao iniciar G733 Control");
 }
